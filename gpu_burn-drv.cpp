@@ -890,12 +890,13 @@ int main(int argc, char **argv) {
             }
         }
         if (argc >= 2 && strncmp(argv[i], "-c", 2) == 0) {
-            thisParam++;
-
-            if (argv[i + 1]) {
-                kernelFile = argv[i + 1];
-                thisParam++;
+            if (i + 1 == args.size()) {
+                fprintf(stderr, "Syntax error near -c\n");
+                exit(EINVAL);
             }
+            kernelFile = argv[++i];
+            thisParam += 2;
+            continue;
         }
         if (argc >= 2 && strncmp(argv[i], "-stts", 2) == 0) {
             thisParam++;
