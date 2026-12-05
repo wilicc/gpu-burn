@@ -388,7 +388,7 @@ void startBurn(int index, int writeFd, T *A, T *B, bool doubles, bool tensors,
     }
 }
 
-int pollTemp(pid_t *p) {
+int pollTemp(pid_t *p, int intervalSec = 2) {
     int tempPipe[2];
     pipe(tempPipe);
 
@@ -397,11 +397,13 @@ int pollTemp(pid_t *p) {
     if (!myPid) {
         close(tempPipe[0]);
         dup2(tempPipe[1], STDOUT_FILENO);
+        std::string intervalMs = std::to_string(intervalSec * 1000);
+        std::string intervalS = std::to_string(intervalSec);
 #if IS_JETSON
-        execlp("tegrastats", "tegrastats", "--interval", "5000", NULL);
+        execlp("tegrastats", "tegrastats", "--interval", intervalMs.c_str(), NULL);
         fprintf(stderr, "Could not invoke tegrastats, no temps available\n");
 #else
-        execlp("nvidia-smi", "nvidia-smi", "-l", "5", "-q", "-d", "TEMPERATURE",
+        execlp("nvidia-smi", "nvidia-smi", "-l", intervalS.c_str(), "-q", "-d", "TEMPERATURE",
                NULL);
         fprintf(stderr, "Could not invoke nvidia-smi, no temps available\n");
 #endif
@@ -455,11 +457,12 @@ void updateTemps(int handle, std::vector<int> *temps) {
 }
 
 void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
-                   int runTime, std::chrono::seconds sigterm_timeout_threshold_secs) {
+                   int runTime, std::chrono::seconds sigterm_timeout_threshold_secs,
+                   int maxTemp = 0) {
     fd_set waitHandles;
 
     pid_t tempPid;
-    int tempHandle = pollTemp(&tempPid);
+    int tempHandle = pollTemp(&tempPid, maxTemp > 0 ? 2 : 5);
     int maxHandle = tempHandle;
 
     FD_ZERO(&waitHandles);
@@ -490,6 +493,10 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
         clientGflops.push_back(0.0f);
         clientFaulty.push_back(false);
     }
+
+    bool tempExceeded = false;
+    int exceededGpu = -1;
+    int exceededTemp = 0;
 
     int changeCount;
     float nextReport = 10.0f;
@@ -536,8 +543,21 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
                 childReport = true;
             }
 
-        if (FD_ISSET(tempHandle, &waitHandles))
+        if (FD_ISSET(tempHandle, &waitHandles)) {
             updateTemps(tempHandle, &clientTemp);
+            if (maxTemp > 0) {
+                for (size_t i = 0; i < clientTemp.size(); ++i) {
+                    if (clientTemp.at(i) > maxTemp) {
+                        tempExceeded = true;
+                        exceededGpu = (int)i;
+                        exceededTemp = clientTemp.at(i);
+                        break;
+                    }
+                }
+                if (tempExceeded)
+                    break;
+            }
+        }
 
         // Resetting the listeners
         FD_ZERO(&waitHandles);
@@ -610,6 +630,13 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
             break;
     }
 
+    if (tempExceeded) {
+        printf("\n\nGPU %d exceeded maximum temperature: %d C (limit: %d C)\n",
+               exceededGpu, exceededTemp, maxTemp);
+        if (exceededGpu >= 0 && (size_t)exceededGpu < clientFaulty.size())
+            clientFaulty.at(exceededGpu) = true;
+    }
+
     printf("\nKilling processes with SIGTERM (soft kill)\n");
     fflush(stdout);
     for (size_t i = 0; i < clientPid.size(); ++i)
@@ -663,12 +690,19 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
     printf("\nTested %d GPUs:\n", (int)clientPid.size());
     for (size_t i = 0; i < clientPid.size(); ++i)
         printf("\tGPU %d: %s\n", (int)i, clientFaulty.at(i) ? "FAULTY" : "OK");
+
+    if (tempExceeded) {
+        printf("\nTest terminated prematurely due to exceeding the configured maximum temp %d C\n",
+               maxTemp);
+        exit(1);
+    }
 }
 
 template <class T>
 void launch(int runLength, bool useDoubles, bool useTensorCores,
             ssize_t useBytes, int device_id, const char * kernelFile,
-            std::chrono::seconds sigterm_timeout_threshold_secs) {
+            std::chrono::seconds sigterm_timeout_threshold_secs,
+            int maxTemp = 0) {
 #if IS_JETSON
     std::ifstream f_model("/proc/device-tree/model");
     std::stringstream ss_model;
@@ -714,7 +748,7 @@ void launch(int runLength, bool useDoubles, bool useTensorCores,
             close(mainPipe[1]);
             int devCount;
             read(readMain, &devCount, sizeof(int));
-            listenClients(clientPipes, clientPids, runLength, sigterm_timeout_threshold_secs);
+            listenClients(clientPipes, clientPids, runLength, sigterm_timeout_threshold_secs, maxTemp);
         }
         for (size_t i = 0; i < clientPipes.size(); ++i)
             close(clientPipes.at(i));
@@ -765,7 +799,7 @@ void launch(int runLength, bool useDoubles, bool useTensorCores,
                     }
                 }
 
-                listenClients(clientPipes, clientPids, runLength, sigterm_timeout_threshold_secs);
+                listenClients(clientPipes, clientPids, runLength, sigterm_timeout_threshold_secs, maxTemp);
             }
         }
         for (size_t i = 0; i < clientPipes.size(); ++i)
@@ -790,6 +824,7 @@ void showHelp() {
            COMPARE_KERNEL);
     printf("-stts T\tSet timeout threshold to T seconds for using SIGTERM to abort child processes before using SIGKILL.  Default is %d\n",
            SIGTERM_TIMEOUT_THRESHOLD_SECS);
+    printf("-t N\tAbort if GPU temperature exceeds N degrees Celsius\n");
     printf("-h\tShow this help message\n\n");
     printf("Examples:\n");
     printf("  gpu-burn -d 3600 # burns all GPUs with doubles for an hour\n");
@@ -797,6 +832,7 @@ void showHelp() {
         "  gpu-burn -m 50%% # burns using 50%% of the available GPU memory\n");
     printf("  gpu-burn -l # list GPUs\n");
     printf("  gpu-burn -i 2 # burns only GPU of index 2\n");
+    printf("  gpu-burn -t 85 3600 # burns all GPUs for an hour, aborting if any exceeds 85C\n");
 }
 
 // NNN MB
@@ -821,6 +857,7 @@ int main(int argc, char **argv) {
     int device_id = -1;
     char *kernelFile = (char *)COMPARE_KERNEL;
     std::chrono::seconds sigterm_timeout_threshold_secs = std::chrono::seconds(SIGTERM_TIMEOUT_THRESHOLD_SECS);
+    int maxTemp = 0;
 
     std::vector<std::string> args(argv, argv + argc);
     for (size_t i = 1; i < args.size(); ++i) {
@@ -854,6 +891,43 @@ int main(int argc, char **argv) {
             std::string(argv[i]).find("-tc") != std::string::npos) {
             useTensorCores = true;
             thisParam++;
+        }
+        if (argc >= 2 && strncmp(argv[i], "-temp", 5) == 0) {
+            thisParam++;
+
+            if (argv[i][5]) {
+                maxTemp = atoi(argv[i] + 5);
+            } else if (i + 1 < args.size()) {
+                i++;
+                thisParam++;
+                maxTemp = atoi(argv[i]);
+            } else {
+                fprintf(stderr, "Syntax error near -temp\n");
+                exit(EINVAL);
+            }
+            if (maxTemp <= 0) {
+                fprintf(stderr, "Invalid maximum temperature: %d (must be positive)\n", maxTemp);
+                exit(EINVAL);
+            }
+        }
+        if (argc >= 2 && strncmp(argv[i], "-t", 2) == 0 &&
+            strcmp(argv[i], "-tc") != 0 && strncmp(argv[i], "-temp", 5) != 0) {
+            thisParam++;
+
+            if (argv[i][2]) {
+                maxTemp = atoi(argv[i] + 2);
+            } else if (i + 1 < args.size()) {
+                i++;
+                thisParam++;
+                maxTemp = atoi(argv[i]);
+            } else {
+                fprintf(stderr, "Syntax error near -t\n");
+                exit(EINVAL);
+            }
+            if (maxTemp <= 0) {
+                fprintf(stderr, "Invalid maximum temperature: %d (must be positive)\n", maxTemp);
+                exit(EINVAL);
+            }
         }
         if (argc >= 2 && strncmp(argv[i], "-m", 2) == 0) {
             thisParam++;
@@ -913,13 +987,17 @@ int main(int argc, char **argv) {
         runLength = atoi(argv[1 + thisParam]);
     printf("Using compare file: %s\n", kernelFile);
     printf("Burning for %d seconds.\n", runLength);
+    if (maxTemp > 0)
+        printf("Maximum temperature limit: %d C\n", maxTemp);
 
     if (useDoubles)
         launch<double>(runLength, useDoubles, useTensorCores, useBytes,
-                       device_id, kernelFile, sigterm_timeout_threshold_secs);
+                       device_id, kernelFile, sigterm_timeout_threshold_secs,
+                       maxTemp);
     else
         launch<float>(runLength, useDoubles, useTensorCores, useBytes,
-                      device_id, kernelFile, sigterm_timeout_threshold_secs);
+                      device_id, kernelFile, sigterm_timeout_threshold_secs,
+                      maxTemp);
 
     return 0;
 }
