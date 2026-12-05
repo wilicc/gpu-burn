@@ -98,8 +98,10 @@ can be set to change the resulting image tag:
     -tc    Try to use Tensor cores (if available)
     -l     List all GPUs in the system
     -i N   Execute only on GPU N
+    -t N   Abort if GPU temperature exceeds N degrees Celsius
     -h     Show this help message
     
     Example:
     gpu_burn -d 3600
+    gpu_burn -t 85 3600
 ```
