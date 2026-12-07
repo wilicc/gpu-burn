@@ -4,3 +4,4 @@ gpu_burn-drv\.o
 compare\.ptx
 
 gpu_burn
+compare.fatbin
