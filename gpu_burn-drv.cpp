@@ -49,6 +49,8 @@
 #include <stdexcept>
 #include <string.h>
 #include <string>
+#include <cstdlib>
+#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -104,6 +106,18 @@ double getTime() {
 }
 
 bool g_running = false;
+bool g_isTty = false;
+
+// Best-effort terminal column count; falls back to $COLUMNS then 80.
+static int getTerminalWidth() {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
+        return ws.ws_col;
+    const char *cols = getenv("COLUMNS");
+    if (cols && atoi(cols) > 0)
+        return atoi(cols);
+    return 80;
+}
 
 template <class T> class GPU_Test {
   public:
@@ -494,6 +508,8 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
     int changeCount;
     float nextReport = 10.0f;
     bool childReport = false;
+    size_t lastProgressLog = 0;
+    int lastRows = 0; // physical rows occupied by the previous progress block
     while (
         (changeCount = select(maxHandle + 1, &waitHandles, NULL, NULL, NULL))) {
         size_t thisTime = time(0);
@@ -550,35 +566,91 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
             float elapsed =
                 fminf((float)(thisTime - startTime) / (float)runTime * 100.0f,
                       100.0f);
-            printf("\r%.1f%%  ", elapsed);
-            printf("proc'd: ");
+
+            // Build the whole line first so we know its exact length.
+            char buf[8192];
+            size_t off = 0;
+            off += snprintf(buf + off, sizeof(buf) - off, "%.1f%%  proc'd: ",
+                            elapsed);
             for (size_t i = 0; i < clientCalcs.size(); ++i) {
-                printf("%d (%.0f Gflop/s) ", clientCalcs.at(i),
-                       clientGflops.at(i));
+                if (off >= sizeof(buf) - 1)
+                    off = sizeof(buf) - 1;
+                off += snprintf(buf + off, sizeof(buf) - off,
+                                "%d (%.0f Gflop/s) ", clientCalcs.at(i),
+                                clientGflops.at(i));
                 if (i != clientCalcs.size() - 1)
-                    printf("- ");
+                    off += snprintf(buf + off, sizeof(buf) - off, "- ");
             }
-            printf("  errors: ");
+            if (off >= sizeof(buf) - 1)
+                off = sizeof(buf) - 1;
+            off += snprintf(buf + off, sizeof(buf) - off, "  errors: ");
             for (size_t i = 0; i < clientErrors.size(); ++i) {
+                if (off >= sizeof(buf) - 1)
+                    off = sizeof(buf) - 1;
                 std::string note = "%d ";
                 if (clientCalcs.at(i) == -1)
                     note += " (DIED!)";
                 else if (clientErrors.at(i))
                     note += " (WARNING!)";
 
-                printf(note.c_str(), clientErrors.at(i));
-                if (i != clientCalcs.size() - 1)
-                    printf("- ");
+                off += snprintf(buf + off, sizeof(buf) - off, note.c_str(),
+                                clientErrors.at(i));
+                if (i != clientErrors.size() - 1)
+                    off += snprintf(buf + off, sizeof(buf) - off, "- ");
             }
-            printf("  temps: ");
+            if (off >= sizeof(buf) - 1)
+                off = sizeof(buf) - 1;
+            off += snprintf(buf + off, sizeof(buf) - off, "  temps: ");
             for (size_t i = 0; i < clientTemp.size(); ++i) {
-                printf(clientTemp.at(i) != 0 ? "%d C " : "-- ",
-                       clientTemp.at(i));
-                if (i != clientCalcs.size() - 1)
-                    printf("- ");
+                if (off >= sizeof(buf) - 1)
+                    off = sizeof(buf) - 1;
+                off += snprintf(buf + off, sizeof(buf) - off,
+                                clientTemp.at(i) != 0 ? "%d C " : "-- ",
+                                clientTemp.at(i));
+                if (i != clientTemp.size() - 1)
+                    off += snprintf(buf + off, sizeof(buf) - off, "- ");
             }
+            if (off >= sizeof(buf))
+                off = sizeof(buf) - 1;
+            buf[off] = '\0';
 
-            fflush(stdout);
+            if (g_isTty) {
+                int width = getTerminalWidth();
+                int maxlen = (width > 1) ? width - 1 : 79;
+                // Split the line into fixed-width chunks so every chunk is
+                // exactly one physical row (never relies on auto-wrap).
+                int rows = (int)((off + maxlen - 1) / maxlen);
+                if (rows < 1)
+                    rows = 1;
+
+                // Move the cursor back to the top of the previous block,
+                // then redraw and clear each row to its end.
+                if (lastRows > 0)
+                    printf("\033[%dA", lastRows);
+                for (int r = 0; r < rows; ++r) {
+                    int start = r * maxlen;
+                    int seg = (int)off - start;
+                    if (seg > maxlen)
+                        seg = maxlen;
+                    if (seg < 0)
+                        seg = 0;
+                    fputc('\r', stdout);
+                    fwrite(buf + start, 1, seg, stdout);
+                    fputs("\033[K\n", stdout);
+                }
+                // Erase any rows left over from a taller previous block.
+                for (int r = rows; r < lastRows; ++r)
+                    fputs("\r\033[K\n", stdout);
+                if (rows > lastRows)
+                    lastRows = rows;
+                fflush(stdout);
+            } else if (thisTime != lastProgressLog) {
+                // Not a tty: always log full lines, at most once per second.
+                lastProgressLog = thisTime;
+                fputs(buf, stdout);
+                fputc('\n', stdout);
+                fflush(stdout);
+            }
 
             for (size_t i = 0; i < clientErrors.size(); ++i)
                 if (clientErrors.at(i))
@@ -586,11 +658,12 @@ void listenClients(std::vector<int> clientFd, std::vector<pid_t> clientPid,
 
             if (nextReport < elapsed) {
                 nextReport = elapsed + 10.0f;
-                printf("\n\tSummary at:   ");
+                printf("\tSummary at:   ");
                 fflush(stdout);
                 system("date"); // Printing a date
                 fflush(stdout);
                 printf("\n");
+                lastRows = 0; // cursor is now below the summary lines
                 for (size_t i = 0; i < clientErrors.size(); ++i)
                     clientErrors.at(i) = 0;
             }
@@ -813,6 +886,10 @@ ssize_t decodeUSEMEM(const char *s) {
 }
 
 int main(int argc, char **argv) {
+    g_isTty = isatty(STDOUT_FILENO);
+    if (g_isTty)
+        setvbuf(stdout, NULL, _IONBF, 0);
+
     int runLength = 10;
     bool useDoubles = false;
     bool useTensorCores = false;
