@@ -27,6 +27,9 @@ You can pass build arguments to specify the CUDA version, the compute capability
 ```plain
 docker build --build-arg CUDA_VERSION=13.0.0 --build-arg COMPUTE=75 --build-arg IMAGE_DISTRO=ubi8 -t gpu-burn .
 ```
+
+`COMPUTE` should match the compute capability of your GPU (see [CUDA GPU Compute Capability](https://developer.nvidia.com/cuda-gpus)), e.g. `90` for Hopper GPUs such as the H100 and H200. The `75` in the example above targets Turing.
+
 ## Binary packages
 
 <https://repology.org/project/gpu-burn/versions>
